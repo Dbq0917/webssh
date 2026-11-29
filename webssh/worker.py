@@ -9,6 +9,7 @@ from uuid import uuid4
 from tornado.ioloop import IOLoop
 from tornado.iostream import _ERRNO_CONNRESET
 from tornado.util import errno_from_exception
+from webssh.utils import to_bytes
 
 
 BUF_SIZE = 32 * 1024
@@ -95,7 +96,7 @@ class Worker(object):
         if not self.data_to_dst:
             return
 
-        data = ''.join(self.data_to_dst)
+        data = b''.join(to_bytes(item) for item in self.data_to_dst)
         logging.debug('{!r} to {}:{}'.format(data, *self.dst_addr))
 
         try:
