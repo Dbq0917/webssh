@@ -1,9 +1,14 @@
 import io
 import unittest
+
+from concurrent.futures import Future
+
 import paramiko
 
 from tornado.httputil import HTTPServerRequest
+from tornado.ioloop import IOLoop
 from tornado.options import options
+from tornado.web import HTTPError
 from tests.utils import read_file, make_tests_data_path
 from webssh import handler
 from webssh import worker
@@ -337,4 +342,63 @@ class TestIndexHandler(unittest.TestCase):
 
         encoding = IndexHandler.get_default_encoding(handler, ssh)
         self.assertEqual("utf-8", encoding)
+
+    def test_concurrent_admission_respects_maxconn(self):
+        ip = '127.0.0.1'
+        maxconn = 20
+        established = 5
+        pending = []
+        futures = []
+        old_maxconn = getattr(options, 'maxconn', 20)
+
+        def submit(ssh_connect, args):
+            future = Future()
+            pending.append(future)
+            return future
+
+        executor = Mock()
+        executor.submit = submit
+
+        def make_handler():
+            obj = IndexHandler.__new__(IndexHandler)
+            obj.debug = False
+            obj.result = {}
+            obj.executor = executor
+            obj.loop = Mock()
+            obj.get_client_addr = lambda: (ip, 8888)
+            obj.check_origin = Mock()
+            obj.get_args = Mock(
+                return_value=('host', 22, 'user', 'pass', None)
+            )
+            obj.ssh_connect = Mock()
+            obj.write = Mock()
+            return obj
+
+        options.maxconn = maxconn
+        IOLoop.current()
+        handler.clients.clear()
+        handler.clients[ip] = {
+            'worker-{}'.format(index): Mock() for index in range(established)
+        }
+
+        try:
+            for _ in range(60):
+                futures.append(IndexHandler.post(make_handler()))
+
+            in_flight = len(pending)
+            established = len(handler.clients[ip]) - in_flight
+
+            self.assertLessEqual(in_flight + established, maxconn)
+            self.assertEqual(in_flight, maxconn - established)
+            self.assertEqual(len(handler.clients[ip]), maxconn)
+
+            rejected = [future for future in futures if future.done()]
+            self.assertEqual(len(rejected), 60 - in_flight)
+            for future in rejected:
+                self.assertIsInstance(future.exception(), HTTPError)
+        finally:
+            options.maxconn = old_maxconn
+            handler.clients.clear()
+            for future in pending:
+                future.cancel()
 

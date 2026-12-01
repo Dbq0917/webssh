@@ -1,8 +1,11 @@
 import logging
+import threading
+
 try:
     import secrets
 except ImportError:
     secrets = None
+
 import tornado.websocket
 
 from uuid import uuid4
@@ -12,19 +15,54 @@ from tornado.util import errno_from_exception
 
 
 BUF_SIZE = 32 * 1024
-clients = {}  # {ip: {id: worker}}
+clients = {}  # {ip: {id: worker or PENDING}}
+clients_lock = threading.RLock()
+PENDING = object()
+
+
+def reserve_slot(ip, maxconn):
+    with clients_lock:
+        workers = clients.setdefault(ip, {})
+        if len(workers) >= maxconn:
+            if not workers:
+                clients.pop(ip, None)
+            return
+
+        token = object()
+        workers[token] = PENDING
+        return token
+
+
+def release_slot(ip, token):
+    with clients_lock:
+        workers = clients.get(ip)
+        if workers is None:
+            return
+
+        workers.pop(token, None)
+        if not workers:
+            clients.pop(ip, None)
+
+
+def register_worker(worker, token):
+    ip = worker.src_addr[0]
+    with clients_lock:
+        workers = clients.setdefault(ip, {})
+        workers.pop(token, None)
+        workers[worker.id] = worker
 
 
 def clear_worker(worker, clients):
-    ip = worker.src_addr[0]
-    workers = clients.get(ip)
-    assert worker.id in workers
-    workers.pop(worker.id)
+    with clients_lock:
+        ip = worker.src_addr[0]
+        workers = clients.get(ip)
+        assert worker.id in workers
+        workers.pop(worker.id)
 
-    if not workers:
-        clients.pop(ip)
-        if not clients:
-            clients.clear()
+        if not workers:
+            clients.pop(ip)
+            if not clients:
+                clients.clear()
 
 
 def recycle_worker(worker):

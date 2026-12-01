@@ -17,7 +17,10 @@ from webssh.utils import (
     to_int, to_ip_address, UnicodeType, is_ip_hostname, is_same_primary_domain,
     is_valid_encoding
 )
-from webssh.worker import Worker, recycle_worker, clients
+from webssh.worker import (
+    Worker, recycle_worker, clients, reserve_slot, release_slot,
+    register_worker
+)
 
 try:
     from json.decoder import JSONDecodeError
@@ -497,33 +500,38 @@ class IndexHandler(MixinHandler, tornado.web.RequestHandler):
             raise ValueError('Uncaught exception')
 
         ip, port = self.get_client_addr()
-        workers = clients.get(ip, {})
-        if workers and len(workers) >= options.maxconn:
+        token = reserve_slot(ip, options.maxconn)
+        if token is None:
             raise tornado.web.HTTPError(403, 'Too many live connections.')
 
-        self.check_origin()
-
         try:
-            args = self.get_args()
-        except InvalidValueError as exc:
-            raise tornado.web.HTTPError(400, str(exc))
+            self.check_origin()
 
-        future = self.executor.submit(self.ssh_connect, args)
+            try:
+                args = self.get_args()
+            except InvalidValueError as exc:
+                raise tornado.web.HTTPError(400, str(exc))
 
-        try:
-            worker = yield future
-        except (ValueError, paramiko.SSHException) as exc:
-            logging.error(traceback.format_exc())
-            self.result.update(status=str(exc))
-        else:
-            if not workers:
-                clients[ip] = workers
-            worker.src_addr = (ip, port)
-            workers[worker.id] = worker
-            self.loop.call_later(options.delay, recycle_worker, worker)
-            self.result.update(id=worker.id, encoding=worker.encoding)
+            future = self.executor.submit(self.ssh_connect, args)
 
-        self.write(self.result)
+            try:
+                worker = yield future
+            except (ValueError, paramiko.SSHException) as exc:
+                logging.error(traceback.format_exc())
+                self.result.update(status=str(exc))
+            else:
+                worker.src_addr = (ip, port)
+                register_worker(worker, token)
+                token = None
+                self.loop.call_later(
+                    options.delay, recycle_worker, worker
+                )
+                self.result.update(id=worker.id, encoding=worker.encoding)
+
+            self.write(self.result)
+        finally:
+            if token is not None:
+                release_slot(ip, token)
 
 
 class WsockHandler(MixinHandler, tornado.websocket.WebSocketHandler):
