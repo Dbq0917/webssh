@@ -3,6 +3,7 @@ import unittest
 import paramiko
 
 from tornado.httputil import HTTPServerRequest
+from tornado.ioloop import IOLoop
 from tornado.options import options
 from tests.utils import read_file, make_tests_data_path
 from webssh import handler
@@ -316,6 +317,88 @@ class TestWsockHandler(unittest.TestCase):
         obj.worker_ref = ref
         WsockHandler.on_message(obj, b'{"data": "somestuff"}')
         obj.close.assert_called_with(reason='Worker closed')
+
+
+class FakeLoop(object):
+
+    def __init__(self):
+        self.mode = None
+        self.call_later_calls = []
+
+    def update_handler(self, fd, mode):
+        self.mode = mode
+
+    def call_later(self, delay, callback, *args):
+        self.call_later_calls.append((delay, callback, args))
+
+    def remove_handler(self, fd):
+        pass
+
+
+class FakeSSH(object):
+
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+class FakeChannel(object):
+
+    def __init__(self, zero_writes=0):
+        self.received = bytearray()
+        self.send_calls = 0
+        self.zero_writes = zero_writes
+        self.closed = False
+
+    def fileno(self):
+        return 1
+
+    def send(self, data):
+        self.send_calls += 1
+        if self.send_calls <= self.zero_writes:
+            return 0
+        self.received.extend(data)
+        return len(data)
+
+    def close(self):
+        self.closed = True
+
+
+class TestWorker(unittest.TestCase):
+
+    def test_zero_window_waits_for_writable_event_without_timer(self):
+        loop = FakeLoop()
+        chan = FakeChannel(zero_writes=2)
+        ssh = FakeSSH()
+        worker_obj = worker.Worker(loop, ssh, chan, ('127.0.0.1', 22))
+
+        chunks = [u'第一段', u' second line', u'\r\n第三段']
+        for chunk in chunks:
+            worker_obj.write(chunk)
+
+        self.assertEqual(chan.send_calls, 1)
+        self.assertEqual(worker_obj.mode, IOLoop.WRITE)
+
+        worker_obj.on_write()
+        self.assertEqual(chan.send_calls, 2)
+        self.assertFalse(worker_obj.closed)
+
+        worker_obj.on_write()
+        while worker_obj.data_to_dst:
+            worker_obj.on_write()
+
+        expected = ''.join(chunks).encode('utf-8')
+        self.assertEqual(bytes(chan.received), expected)
+        self.assertEqual(worker_obj.data_to_dst, [])
+        self.assertEqual(worker_obj.data_to_dst_size, 0)
+        self.assertEqual(worker_obj.mode, IOLoop.READ)
+        self.assertFalse(worker_obj.closed)
+        self.assertFalse(chan.closed)
+        self.assertFalse(ssh.closed)
+        self.assertEqual(loop.call_later_calls, [])
+
 
 class TestIndexHandler(unittest.TestCase):
     def test_null_in_encoding(self):

@@ -590,8 +590,7 @@ class WsockHandler(MixinHandler, tornado.websocket.WebSocketHandler):
 
         data = msg.get('data')
         if data and isinstance(data, UnicodeType):
-            worker.data_to_dst.append(data)
-            worker.on_write()
+            worker.write(data)
 
     def on_close(self):
         logging.info('Disconnected from {}:{}'.format(*self.src_addr))
