@@ -404,6 +404,33 @@ jQuery(function($){
       }
     }
 
+    function decode_terminal_data(data) {
+      // Frames are arbitrary byte chunks: a multibyte character may be
+      // split across two frames (an old backend cuts at the 32K read
+      // boundary).  Streaming mode keeps the incomplete tail in the
+      // decoder and stitches it with the next frame; invalid bytes are
+      // replaced by U+FFFD without dropping the rest of the frame.
+      if (window.TextDecoder) {
+        return decoder.decode(data, {stream: true});
+      }
+      var blob = data instanceof window.Blob ? data : new window.Blob([data]);
+      read_as_text_with_encoding(blob, term_write, encoding);
+    }
+
+    function flush_terminal_decoder() {
+      if (!window.TextDecoder) {
+        return;
+      }
+      try {
+        var tail = decoder.decode();
+        if (tail) {
+          term_write(tail);
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
     function set_encoding(new_encoding) {
       // for console use
       if (!new_encoding) {
@@ -540,8 +567,13 @@ jQuery(function($){
       }
     };
 
+    sock.binaryType = 'arraybuffer';
+
     sock.onmessage = function(msg) {
-      read_file_as_text(msg.data, term_write, decoder);
+      var text = decode_terminal_data(msg.data);
+      if (text !== undefined) {
+        term_write(text);
+      }
     };
 
     sock.onerror = function(e) {
@@ -549,6 +581,7 @@ jQuery(function($){
     };
 
     sock.onclose = function(e) {
+      flush_terminal_decoder();
       term.dispose();
       term = undefined;
       sock = undefined;

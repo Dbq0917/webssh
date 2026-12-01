@@ -1,6 +1,8 @@
 import json
 import random
 import threading
+import unittest
+from unittest.mock import Mock
 import tornado.websocket
 import tornado.gen
 
@@ -15,7 +17,7 @@ from webssh.settings import (
     get_app_settings, get_server_settings, max_body_size
 )
 from webssh.utils import to_str
-from webssh.worker import clients
+from webssh.worker import Worker, clients
 
 try:
     from urllib.parse import urlencode
@@ -790,3 +792,60 @@ class TestAppWithUnknownEncoding(OtherTestBase):
         dic = json.loads(to_str(response.body))
         self.assert_status_none(dic)
         self.assertEqual(dic['encoding'], 'utf-8')
+
+
+class TestAppWithMultibyteFrameBoundary(unittest.TestCase):
+    """A 32K read can cut a GBK character in two; frames stay clean.
+
+    The backend moves each cut to a character boundary and carries the
+    incomplete tail into the next frame, so every pushed frame decodes
+    on its own and the original byte stream is reassembled unchanged.
+    """
+
+    encoding = 'gbk'
+    first_line = u'\u90e8\u7f72\u6210\u529f\r\n'  # 部署成功\r\n
+
+    def make_worker(self, chunks):
+        chan = Mock()
+        chan.fileno.return_value = 12345
+        chan.recv.side_effect = chunks
+
+        ws_handler = Mock()
+        ws_handler.src_addr = ('127.0.0.1', 54321)
+
+        worker = Worker(Mock(), Mock(), chan, ('127.0.0.1', 22))
+        worker.encoding = self.encoding
+        worker.set_handler(ws_handler)
+        return worker, ws_handler
+
+    def test_first_line_split_in_the_middle_is_pushed_without_replacement(self):
+        raw = self.first_line.encode(self.encoding)
+        cut = len(raw) // 2
+        first_chunk = raw[:cut]
+        second_chunk = raw[cut:]
+
+        # The cut lands inside a two-byte GBK character, so neither raw
+        # half is a complete frame when decoded on its own.
+        with self.assertRaises(UnicodeDecodeError):
+            first_chunk.decode(self.encoding)
+        with self.assertRaises(UnicodeDecodeError):
+            second_chunk.decode(self.encoding)
+
+        worker, ws_handler = self.make_worker(
+            [first_chunk, second_chunk]
+        )
+        worker.on_read()
+        worker.on_read()
+
+        frames = [
+            call_args[0][0]
+            for call_args in ws_handler.write_message.call_args_list
+        ]
+        self.assertEqual(len(frames), 2)
+        for frame in frames:
+            text = frame.decode(self.encoding)  # strict, no replacement
+            self.assertNotIn(u'\ufffd', text)
+        self.assertEqual(b''.join(frames), raw)
+        self.assertEqual(
+            b''.join(frames).decode(self.encoding), self.first_line
+        )

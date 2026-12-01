@@ -15,6 +15,52 @@ BUF_SIZE = 32 * 1024
 clients = {}  # {ip: {id: worker}}
 
 
+def character_boundary(data, encoding):
+    """Return the offset of the last complete character in ``data``.
+
+    The cut is moved to a character boundary: a trailing byte sequence
+    that does not yet contain all the bytes of one character is left
+    for the next frame.  Bytes that are genuinely invalid inside the
+    chunk are cut past instead of being buffered forever, so the stream
+    keeps moving; the page decoder renders them as replacement chars.
+    """
+    try:
+        data.decode(encoding)
+    except UnicodeDecodeError as exc:
+        if exc.end >= len(data):
+            return exc.start
+        return exc.end
+    return len(data)
+
+
+class FrameFramer(object):
+    """Frame SSH bytes at character boundaries for the negotiated encoding.
+
+    Every ``recv(BUF_SIZE)`` chunk is forwarded immediately as one
+    websocket frame; only the small incomplete tail of a multibyte
+    character is carried into the next chunk.  ``flush`` returns the
+    carried tail when the channel reaches its end.
+    """
+
+    def __init__(self, encoding='utf-8'):
+        self.encoding = encoding or 'utf-8'
+        self.pending = b''
+
+    def feed(self, data):
+        if self.pending:
+            data = self.pending + data
+            self.pending = b''
+        cut = character_boundary(data, self.encoding)
+        frame = data[:cut]
+        self.pending = data[cut:]
+        return frame
+
+    def flush(self):
+        tail = self.pending
+        self.pending = b''
+        return tail
+
+
 def clear_worker(worker, clients):
     ip = worker.src_addr[0]
     workers = clients.get(ip)
@@ -46,6 +92,15 @@ class Worker(object):
         self.handler = None
         self.mode = IOLoop.READ
         self.closed = False
+        self.framer = FrameFramer()
+
+    @property
+    def encoding(self):
+        return self.framer.encoding
+
+    @encoding.setter
+    def encoding(self, value):
+        self.framer.encoding = value or 'utf-8'
 
     def __call__(self, fd, events):
         if events & IOLoop.READ:
@@ -81,14 +136,30 @@ class Worker(object):
         else:
             logging.debug('{!r} from {}:{}'.format(data, *self.dst_addr))
             if not data:
+                self.flush_pending()
                 self.close(reason='chan closed')
                 return
 
-            logging.debug('{!r} to {}:{}'.format(data, *self.handler.src_addr))
+            frame = self.framer.feed(data)
+            logging.debug('{!r} to {}:{}'.format(
+                frame, *self.handler.src_addr))
+            if not frame:
+                return
             try:
-                self.handler.write_message(data, binary=True)
+                self.handler.write_message(frame, binary=True)
             except tornado.websocket.WebSocketClosedError:
                 self.close(reason='websocket closed')
+
+    def flush_pending(self):
+        tail = self.framer.flush()
+        if not tail:
+            return
+        logging.debug('Flushing pending {!r} to {}:{}'.format(
+            tail, *self.handler.src_addr))
+        try:
+            self.handler.write_message(tail, binary=True)
+        except tornado.websocket.WebSocketClosedError:
+            self.close(reason='websocket closed')
 
     def on_write(self):
         logging.debug('worker {} on write'.format(self.id))
